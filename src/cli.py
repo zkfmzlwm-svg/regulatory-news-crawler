@@ -7,13 +7,13 @@ from typing import List
 
 from . import __version__
 from .crawler import RECENT_DAYS, crawl_all, format_report, load_sources, save_sources
-from .fetcher import fetch_full_text
 from .models import Article
 from .paths import FORMAT_CONFIG as DEFAULT_FORMAT_CONFIG
 from .paths import OUTPUT_DIR as DEFAULT_OUTPUT_DIR
 from .paths import SOURCES_CONFIG as DEFAULT_SOURCES_CONFIG
 from .storage import DEFAULT_DB_PATH, Storage
-from .summarizer import SummaryEntry, load_format, output_extension, summarize_article, write_summaries
+from .claude_cli import ClaudeUnavailableError
+from .summarizer import SummaryEntry, load_format, output_extension, summarize_all, write_summaries
 from .utils import clean_text, local_date
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -144,12 +144,14 @@ def cmd_summarize(args):
         return
 
     fmt = load_format(args.format_config)
-    entries: List[SummaryEntry] = []
-    for i, a in enumerate(articles, start=1):
-        print(f"요약 중: [{a.tag or a.source}] {a.title}")
-        full_text = fetch_full_text(a.url)
-        body = summarize_article(a, full_text, mode=args.mode)
-        entries.append(SummaryEntry(index=i, article=a, body=body))
+    try:
+        entries: List[SummaryEntry] = summarize_all(
+            articles, args.mode, fmt,
+            on_progress=lambda i, n, title: print(f"요약 중 ({i}/{n}): {title}"),
+        )
+    except ClaudeUnavailableError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
 
     if args.output:
         output_path = args.output
@@ -226,9 +228,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_summarize.add_argument(
         "--mode",
-        choices=["free", "simple"],
+        choices=["free", "simple", "claude"],
         default="free",
-        help="free=무료 번역(Google, 기본값), simple=번역 없이 원문 문장만 추출",
+        help="free=무료 번역(Google, 기본값), simple=번역 없이 원문 문장만 추출, "
+        "claude=내 PC 의 Claude Code(구독 로그인)로 한국어 요약",
     )
     p_summarize.set_defaults(func=cmd_summarize)
 

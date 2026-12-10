@@ -13,15 +13,17 @@ from tkinter.scrolledtext import ScrolledText
 
 from src import __version__
 from src.crawler import RECENT_DAYS, crawl_all, format_report, load_sources, save_sources
-from src.fetcher import fetch_full_text, fetch_page
+from src.fetcher import fetch_page
 from src.models import Article
 from src.paths import FORMAT_CONFIG, OUTPUT_DIR, SOURCES_CONFIG, ensure_default_config
 from src.storage import DEFAULT_DB_PATH, Storage
+from src.claude_cli import INSTALL_HINT, find_claude
 from src.summarizer import (
     SummaryEntry,
     load_format,
     output_extension,
     render_txt,
+    summarize_all,
     summarize_article,
     translate_titles,
     write_summaries,
@@ -98,6 +100,7 @@ class App(Tk):
         url_bar.pack(fill="x")
         ttk.Label(url_bar, text="웹페이지 주소").pack(side="left")
         self.url_buttons = [
+            ttk.Button(url_bar, text="🤖 이 페이지 Claude 요약", command=lambda: self.start_url_summarize("claude")),
             ttk.Button(url_bar, text="🌍 이 페이지 번역 요약", command=lambda: self.start_url_summarize("free")),
             ttk.Button(url_bar, text="🆓 이 페이지 요약 (영어)", command=lambda: self.start_url_summarize("simple")),
         ]
@@ -163,6 +166,7 @@ class App(Tk):
         ttk.Button(action_frame, text="선택 모두 해제", command=self.clear_selection).pack(side="left", padx=(12, 0))
 
         self.summary_buttons = [
+            ttk.Button(action_frame, text="🤖 Claude 요약 (구독)", command=lambda: self.start_summarize("claude")),
             ttk.Button(action_frame, text="🌍 번역 요약 (무료)", command=lambda: self.start_summarize("free")),
             ttk.Button(action_frame, text="🆓 단순 요약 (영어)", command=lambda: self.start_summarize("simple")),
         ]
@@ -325,7 +329,15 @@ class App(Tk):
         for btn in self.summary_buttons + self.url_buttons:
             btn.config(state="disabled" if busy else "normal")
 
+    def _claude_ready(self, mode: str) -> bool:
+        if mode == "claude" and not find_claude():
+            messagebox.showerror("Claude Code 없음", INSTALL_HINT)
+            return False
+        return True
+
     def start_summarize(self, mode: str):
+        if not self._claude_ready(mode):
+            return
         if not self.selected_ids:
             messagebox.showinfo("알림", "표의 '선택' 칸을 클릭해 요약할 기사를 먼저 골라주세요.")
             return
@@ -343,13 +355,10 @@ class App(Tk):
         try:
             fmt = load_format(str(FORMAT_CONFIG))
             selected_articles = self.store.get_by_ids(ids)
-            entries = []
-            total = len(selected_articles)
-            for i, a in enumerate(selected_articles, start=1):
-                self.task_queue.put(("progress", (i, total, a.title)))
-                full_text = fetch_full_text(a.url)
-                body = summarize_article(a, full_text, mode=mode)
-                entries.append(SummaryEntry(index=i, article=a, body=body))
+            entries = summarize_all(
+                selected_articles, mode, fmt,
+                on_progress=lambda i, n, title: self.task_queue.put(("progress", (i, n, title))),
+            )
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_path = str(OUTPUT_DIR / f"summary_{ts}.{output_extension(fmt)}")
@@ -368,6 +377,8 @@ class App(Tk):
             return
         if not url.lower().startswith(("http://", "https://")):
             url = "https://" + url
+        if not self._claude_ready(mode):
+            return
         self._set_summarizing(True)
         self.status_var.set(f"페이지 가져오는 중: {url}")
         threading.Thread(target=self._url_summarize_worker, args=(url, mode), daemon=True).start()
@@ -380,7 +391,9 @@ class App(Tk):
             if not full_text:
                 raise RuntimeError(f"페이지 본문을 가져오지 못했습니다.\n{url}")
             article = Article(source=urlparse(url).netloc, title=title or url, url=url)
-            body = summarize_article(article, full_text, mode=mode)
+            if mode == "claude":
+                self.task_queue.put(("progress", (1, 1, f"Claude 요약 중 - {article.title}")))
+            body = summarize_article(article, full_text, mode=mode, fmt=fmt)
             entries = [SummaryEntry(index=1, article=article, body=body)]
 
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")

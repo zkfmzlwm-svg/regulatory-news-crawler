@@ -1,14 +1,18 @@
 import logging
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import yaml
 
+from .claude_cli import ClaudeCLIError, ClaudeUnavailableError, run_claude
+from .fetcher import fetch_full_text
 from .models import Article
 from .translate import TranslationError, translate_texts
-from .utils import clean_text, is_pdf_url, strip_tags
+from .utils import clean_text, is_pdf_url, local_date, strip_tags
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +113,8 @@ def _has_cjk(text: str) -> bool:
 class SummaryFormat:
     title: str
     output_format: str
+    claude_model: str = ""  # 비우면 Claude Code 에 설정된 기본 모델
+    claude_prompt: str = ""  # 비우면 기본 지시문(CLAUDE_INSTRUCTIONS)
 
 
 @dataclass
@@ -133,6 +139,8 @@ def load_format(config_path: str) -> SummaryFormat:
     return SummaryFormat(
         title=data.get("title", "규제동향 요약"),
         output_format=data.get("output_format", "md"),
+        claude_model=str(data.get("claude_model") or "").strip(),
+        claude_prompt=str(data.get("claude_prompt") or "").strip(),
     )
 
 
@@ -295,6 +303,66 @@ def _summarize_free_translate(article: Article, full_text: Optional[str]) -> str
     return "\n".join(lines)
 
 
+# Claude 요약: 기사 하나에 claude 를 한 번 실행한다. 동시에 몇 건씩 돌려 전체 시간을 줄인다
+CLAUDE_WORKERS = 3
+# 아주 긴 페이지(가이드라인 전문 등)는 앞부분만 보낸다. 구독 사용량을 아끼기 위함
+CLAUDE_MAX_CHARS = 30000
+
+CLAUDE_INSTRUCTIONS = """아래 기사를 국내 제약사 RA(허가·규제) 담당자가 빠르게 파악할 수 있게 한국어로 요약하세요.
+
+출력 형식 (이 형식 외의 말은 쓰지 말 것):
+- 핵심 내용 불릿 3~5개. 각 줄은 "- " 로 시작하고 1~2문장, 개조식(~함, ~임, ~예정)으로 간결하게
+- 마지막 줄: "- 시사점: ..." 국내 제약사·허가 업무에 미칠 영향이나 확인할 점 1문장 (본문에 근거가 없으면 이 줄은 생략)
+
+작성 규칙:
+- 본문에 있는 내용만 쓰고 추측하거나 지어내지 말 것
+- 누가(기관), 무엇을(조치·결정·가이드라인), 대상(제품·성분·업체), 시점(날짜·시행일·의견제출 기한)을 우선 담을 것
+- 기관명·제품명·성분명·가이드라인 번호(예: ICH Q1, 21 CFR 211)는 원문 표기를 살리고, 필요하면 괄호로 한국어를 덧붙일 것
+- 날짜는 2026-03-15 처럼 연-월-일로 쓸 것
+- 기사 제목·링크는 프로그램이 따로 붙이므로 다시 쓰지 말 것. 단 제목이 영어·한국어가 아니면(일본어·중국어 등) 첫 줄을 "- 제목: (한국어 번역)" 으로 쓸 것
+- 마크다운 굵게·머리말·코드블록 없이 "- " 불릿 줄만 출력할 것"""
+
+
+def _claude_prompt(article: Article, full_text: Optional[str], fmt: Optional["SummaryFormat"]) -> str:
+    instructions = (fmt.claude_prompt if fmt and fmt.claude_prompt else CLAUDE_INSTRUCTIONS).strip()
+    body = (full_text or "").strip()
+    note = ""
+    if not body:
+        body = clean_text(strip_tags(article.excerpt or ""))
+        note = "(원문 페이지를 가져오지 못해 목록의 소개글만 있음. 아는 만큼만 요약하고 마지막에 \"- (원문 본문 미확인, 제목·소개글 기준)\" 줄을 붙일 것)\n"
+    elif len(body) > CLAUDE_MAX_CHARS:
+        body = body[:CLAUDE_MAX_CHARS] + "\n...(이하 생략)"
+    meta = [f"제목: {clean_text(article.title)}", f"출처: {article.tag or article.source}"]
+    if article.published_at:
+        meta.append(f"발행일: {local_date(article.published_at)}")
+    meta.append(f"링크: {article.url}")
+    return f"{instructions}\n\n<기사>\n" + "\n".join(meta) + f"\n{note}\n본문:\n{body or '(없음)'}\n</기사>\n"
+
+
+def _clean_claude_output(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("```") or line.startswith("#"):
+            continue
+        line = _LIST_MARKER.sub("", line).replace("**", "").strip()
+        if line:
+            lines.append(f"- {line}")
+    return "\n".join(lines)
+
+
+def _summarize_claude(article: Article, full_text: Optional[str], fmt: Optional["SummaryFormat"]) -> str:
+    """내 PC 의 Claude Code(구독 로그인)로 본문을 읽고 재구성한 한국어 요약."""
+    try:
+        out = run_claude(_claude_prompt(article, full_text, fmt), model=fmt.claude_model if fmt else "")
+    except ClaudeUnavailableError:
+        raise  # 설치·로그인 문제는 나머지 기사도 실패하므로 전체를 멈춘다
+    except ClaudeCLIError as exc:
+        logger.warning("Claude 요약 실패 (%s): %s", article.title, exc)
+        return f"- (Claude 요약 실패: {exc})"
+    return _clean_claude_output(out) or "- (Claude 가 빈 요약을 돌려줬습니다)"
+
+
 TITLE_BATCH = 25
 _HANGUL = re.compile(r"[\uac00-\ud7a3]")
 
@@ -312,19 +380,62 @@ def translate_titles(titles: List[str]) -> List[str]:
     return out
 
 
-def summarize_article(article: Article, full_text: Optional[str], mode: str = "free") -> str:
+def summarize_article(
+    article: Article, full_text: Optional[str], mode: str = "free", fmt: Optional[SummaryFormat] = None
+) -> str:
     """체크한 기사 본문을 요약해 body(불릿 텍스트)를 반환. API 키 불필요.
 
     mode:
       - "simple": 번역 없이 원문 문장을 그대로 추출
       - "free": Google 번역(비공식, 무료)으로 문장을 한국어로 번역
+      - "claude": 내 PC 의 Claude Code(구독 로그인)로 내용을 재구성한 한국어 요약
     """
     if not full_text and not article.excerpt and is_pdf_url(article.url):
         # 제목 한 줄만 번역해 보여주는 것보다 원문을 직접 열어보라고 안내 (예: NMPA 뉴스레터)
         return "- (PDF 문서라 본문을 자동으로 요약할 수 없습니다. 링크에서 직접 확인하세요)"
     if mode == "simple":
         return _summarize_fallback(article, full_text)
+    if mode == "claude":
+        return _summarize_claude(article, full_text, fmt)
     return _summarize_free_translate(article, full_text)
+
+
+def summarize_all(
+    articles: List[Article],
+    mode: str,
+    fmt: SummaryFormat,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+) -> List[SummaryEntry]:
+    """기사마다 원문을 가져와 요약한다. Claude 모드는 몇 건씩 동시에 처리하고, 결과 순서는 입력 순서를 따른다."""
+    total = len(articles)
+    done = [0]
+    lock = threading.Lock()
+
+    def one(a: Article) -> str:
+        body = summarize_article(a, fetch_full_text(a.url), mode=mode, fmt=fmt)
+        with lock:
+            done[0] += 1
+            n = done[0]
+        if on_progress:
+            on_progress(n, total, f"완료 - {a.title}")
+        return body
+
+    if mode == "claude" and total > 1:
+        with ThreadPoolExecutor(max_workers=CLAUDE_WORKERS) as pool:
+            futures = [pool.submit(one, a) for a in articles]
+            try:
+                bodies = [f.result() for f in futures]
+            except ClaudeUnavailableError:
+                for f in futures:
+                    f.cancel()
+                raise
+    else:
+        bodies = []
+        for i, a in enumerate(articles, start=1):
+            if on_progress:
+                on_progress(i, total, a.title)
+            bodies.append(summarize_article(a, fetch_full_text(a.url), mode=mode, fmt=fmt))
+    return [SummaryEntry(index=i, article=a, body=b) for i, (a, b) in enumerate(zip(articles, bodies), start=1)]
 
 
 def render_markdown(fmt: SummaryFormat, entries: List[SummaryEntry]) -> str:

@@ -2,6 +2,17 @@
 
 버전 규칙: 0.1 → 0.2 → 0.3 … 순으로 올리며, 공식 사용 전까지는 0.x 로 운영한다.
 
+## v0.13 — 2026-12-10
+
+- **🤖 Claude 요약 (구독)** 버튼 추가 (기사 목록 요약 / 웹페이지 주소 요약 모두)
+  - 내 PC 에 설치된 Claude Code(`claude` 명령)를 실행해, 본인 Claude 구독(Pro/Max 등) 로그인으로 요약. API 키·추가 비용 없음
+  - 문장을 뽑아 번역만 하던 기존 방식과 달리, 본문을 읽고 핵심 3~5줄 + `시사점` 줄로 재구성한 한국어 요약
+  - 기사 3건씩 동시에 요약 (기사당 10~20초)
+  - 구독 로그인으로만 동작하도록 `ANTHROPIC_API_KEY` 환경변수는 넘기지 않음. 파일 읽기·웹 검색 등 도구는 끈 채 본문만 전달
+  - Claude Code 가 없거나 로그인 안 된 경우 설치·로그인 방법을 안내하고 중단
+- `config/summary_format.yaml` 에 `claude_model`(sonnet/opus/haiku), `claude_prompt`(요약 지시문 바꾸기) 설정 추가
+- CLI: `python main.py summarize --mode claude`
+
 ## v0.12 — 2026-11-19
 
 - 수집 사이트 추가: GMPAI - Guideline Revisions (KR), 태그 `[GMPAI]`
